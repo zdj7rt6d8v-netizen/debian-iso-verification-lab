@@ -1,0 +1,56 @@
+name: Linux Isolation Preflight
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  isolation-preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - name: Inspect isolation prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "=== ISOLATION PREFLIGHT ==="
+
+          echo "=== RUNNER IDENTITY ==="
+          echo "Image OS: ${ImageOS:-unknown}"
+          echo "Image Version: ${ImageVersion:-unknown}"
+          uname -m
+
+          echo "=== VERIFIER IDENTITIES ==="
+          for tool in gpg gpgv; do
+            path="$(command -v "$tool")"
+            realpath "$path"
+            sha256sum "$path"
+            dpkg-query -S "$path"
+          done
+
+          echo "=== PACKAGE VERSIONS ==="
+          dpkg-query -W gpg gpgv gnupg
+
+          echo "=== PACKAGE INTEGRITY ==="
+          dpkg -V gpg gpgv gnupg
+
+          echo "=== STATIC DEPENDENCIES ==="
+          readelf -d /usr/bin/gpg
+          readelf -d /usr/bin/gpgv
+
+          echo "=== DOCKER VERSION ==="
+          docker version
+
+          echo "=== DOCKER SECURITY OPTIONS ==="
+          docker info --format '{{json .SecurityOptions}}'
+
+          echo "=== LOCAL CONTAINER IMAGES ==="
+          docker image ls --digests
+
+          echo "=== KERNEL SECURITY ==="
+          cat /proc/sys/kernel/seccomp/actions_avail
+
+          echo "=== PREFLIGHT COMPLETE ==="
