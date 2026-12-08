@@ -1,0 +1,259 @@
+
+name: Debian Trust Validation
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  trust-validation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Validate Debian public trust
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BASE="docker.io/library/ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391"
+
+          FPR="DF9B9C49EAA9298432589D76DA87E80D6294BE9B"
+
+          WORK="$(mktemp -d)"
+          cd "$WORK"
+
+          echo "=== BOOT-05B-ALT-09B ==="
+          date -u
+          echo "Runner image: ${ImageVersion:-unknown}"
+
+          docker pull --platform linux/amd64 "$BASE"
+
+          test "$(docker image inspect "$BASE" --format '{{.Id}}')" = "sha256:c847a562cd51fccc7a4a756c7afe6fba01e5249a7c8d611e7501137f4bcbb7bd"
+
+          cat > Dockerfile <<'EOF'
+          FROM docker.io/library/ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+          RUN apt-get -o Acquire::AllowInsecureRepositories=false \
+              -o Acquire::AllowDowngradeToInsecureRepositories=false update \
+              && apt-get install -y --no-install-recommends \
+              gpg=2.4.4-2ubuntu17.6 \
+              gpgv=2.4.4-2ubuntu17.6 \
+              python3 ca-certificates \
+              && rm -rf /var/lib/apt/lists/*
+          EOF
+
+          docker build --no-cache \
+            --platform linux/amd64 \
+            -t debian-trust-lab:alt09b .
+
+          IMAGE="$(docker image inspect \
+            debian-trust-lab:alt09b --format '{{.Id}}')"
+
+          echo "Image: $IMAGE"
+
+          mkdir -p inputs
+
+          echo "=== ACQUIRE CURRENT PUBLIC KEY ==="
+
+          curl --fail --silent --show-error \
+            --proto '=https' \
+            --max-time 60 \
+            --max-filesize 1048576 \
+            "https://keyring.debian.org/pks/lookup?op=get&search=0x${FPR}" \
+            -o inputs/current-key.asc
+
+          sha256sum inputs/current-key.asc
+          wc -c inputs/current-key.asc
+
+          cat > seccomp.json <<'EOF'
+          {
+            "defaultAction": "SCMP_ACT_ALLOW",
+            "syscalls": [
+              {
+                "names": [
+                  "socket", "socketpair", "connect",
+                  "bind", "listen", "accept", "accept4",
+                  "io_uring_setup", "io_uring_enter",
+                  "io_uring_register"
+                ],
+                "action": "SCMP_ACT_ERRNO",
+                "errnoRet": 1
+              }
+            ]
+          }
+          EOF
+
+          sha256sum Dockerfile seccomp.json
+
+          timeout 120s docker run --rm -i \
+            --pull=never \
+            --network none \
+            --read-only \
+            --user 65534:65534 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges=true \
+            --security-opt "seccomp=$WORK/seccomp.json" \
+            --memory 512m \
+            --memory-swap 512m \
+            --cpus 1 \
+            --pids-limit 64 \
+            --ipc none \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777 \
+            --mount "type=bind,src=$WORK/inputs,dst=/inputs,readonly" \
+            --env HOME=/tmp \
+            --env GNUPGHOME=/tmp/gnupg \
+            "$IMAGE" python3 - <<'PY'
+          import os
+          import socket
+          import errno
+          import subprocess
+          import hashlib
+          import time
+
+          FPR = "DF9B9C49EAA9298432589D76DA87E80D6294BE9B"
+
+          def check(condition, label):
+              if not condition:
+                  raise RuntimeError("FAIL - " + label)
+              print("PASS - " + label, flush=True)
+
+          def run(args):
+              p = subprocess.run(
+                  args, capture_output=True, text=True,
+                  timeout=30
+              )
+              print(p.stdout, flush=True)
+              print(p.stderr, flush=True)
+              check(p.returncode == 0, args[0] + " exit")
+              return p.stdout
+
+          print("=== ISOLATION REGRESSION ===")
+
+          check(os.getuid() == 65534, "Non-root UID")
+
+          status = {}
+          with open("/proc/self/status") as f:
+              for line in f:
+                  if ":" in line:
+                      k, v = line.split(":", 1)
+                      status[k] = v.strip()
+
+          check(status["NoNewPrivs"] == "1", "No new privileges")
+          check(int(status["CapEff"], 16) == 0, "No capabilities")
+          check(int(status["CapBnd"], 16) == 0, "No bounding capabilities")
+          check(status["Seccomp"] == "2", "Seccomp active")
+          check(bool(os.statvfs("/").f_flag & os.ST_RDONLY),
+                "Read-only root")
+          check(bool(os.statvfs("/inputs").f_flag & os.ST_RDONLY),
+                "Read-only inputs")
+
+          for family in (socket.AF_INET, socket.AF_INET6, socket.AF_UNIX):
+              try:
+                  s = socket.socket(family, socket.SOCK_STREAM)
+              except OSError as e:
+                  check(e.errno == errno.EPERM, "Socket denied")
+              else:
+                  s.close()
+                  raise RuntimeError("FAIL - Socket permitted")
+
+          print("=== PACKAGE INTEGRITY ===")
+
+          run(["dpkg-query", "-W", "gpg", "gpgv"])
+
+          allowed = {
+              "/usr/share/man/man1/gpg.1.gz",
+              "/usr/share/man/man1/gpgv.1.gz",
+              "/usr/share/doc/gpgv/NEWS.Debian.gz"
+          }
+
+          result = run(["dpkg", "-V", "gpg", "gpgv"])
+
+          for line in result.splitlines():
+              if not line.strip():
+                  continue
+              fields = line.split()
+              check(fields[0] == "missing" and fields[-1] in allowed,
+                    "Documentation-only discrepancy: " + line)
+
+          print("=== PACKAGE EXCLUSION RULES ===")
+
+          for name in sorted(os.listdir("/etc/dpkg/dpkg.cfg.d")):
+              path = "/etc/dpkg/dpkg.cfg.d/" + name
+              if os.path.isfile(path):
+                  with open(path) as f:
+                      for line in f:
+                          if line.strip().startswith(
+                              ("path-exclude", "path-include")
+                          ):
+                              print(name, line.strip())
+
+          print("=== VERIFIER IDENTITIES ===")
+
+          for path in ("/usr/bin/gpg", "/usr/bin/gpgv"):
+              with open(path, "rb") as f:
+                  print(hashlib.sha256(f.read()).hexdigest(), path)
+
+          print("=== CURRENT PUBLIC KEY ===")
+
+          os.mkdir("/tmp/gnupg", 0o700)
+
+          common = [
+              "gpg", "--no-options",
+              "--homedir", "/tmp/gnupg",
+              "--batch", "--no-tty",
+              "--no-autostart",
+              "--disable-dirmngr",
+              "--no-auto-key-retrieve",
+              "--no-auto-key-import",
+              "--no-auto-check-trustdb"
+          ]
+
+          run(common + ["--import", "/inputs/current-key.asc"])
+
+          listing = run(common + [
+              "--with-colons", "--with-fingerprint",
+              "--with-subkey-fingerprint", "--list-keys"
+          ])
+
+          rows = [line.split(":") for line in listing.splitlines()]
+          primary = [r for r in rows if r[0] == "pub"]
+          fingerprints = [r[9] for r in rows if r[0] == "fpr"]
+
+          check(len(primary) == 1, "Single primary key")
+          check(bool(fingerprints) and fingerprints[0] == FPR,
+                "Expected primary fingerprint")
+
+          key = primary[0]
+
+          check(key[1] not in ("r", "e", "d", "i"),
+                "No revoked, expired, disabled or invalid primary key")
+
+          expiration = int(key[6] or "0")
+
+          check(expiration == 0 or expiration > time.time(),
+                "Primary key expiration")
+
+          print("=== SELF-SIGNATURE VALIDATION ===")
+
+          signatures = run(common + [
+              "--with-colons", "--check-sigs", FPR
+          ])
+
+          sigrows = [
+              line.split(":") for line in signatures.splitlines()
+              if line.startswith("sig:")
+          ]
+
+          valid_self = [
+              r for r in sigrows
+              if len(r) > 4 and r[1] == "!"
+              and r[4].upper() == FPR[-16:]
+          ]
+
+          check(bool(valid_self), "Valid self-signature")
+
+          print("=== PUBLIC KEY INSPECTION COMPLETE ===")
+          PY
+
+          echo "=== BOOT-05B-ALT-09B COMPLETE ==="
