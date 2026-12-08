@@ -1,0 +1,210 @@
+name: Linux Container Isolation Test
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  isolation-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Prepare and validate isolated container
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BASE="docker.io/library/ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391"
+
+          WORK="$(mktemp -d)"
+          cd "$WORK"
+
+          echo "=== BOOT-05B-ALT-07 ==="
+          echo "Runner image: ${ImageVersion:-unknown}"
+
+          echo "=== ACQUIRE PINNED BASE ==="
+          docker pull --platform linux/amd64 "$BASE"
+
+          echo "=== VERIFY BASE ID ==="
+          EXPECTED="sha256:c847a562cd51fccc7a4a756c7afe6fba01e5249a7c8d611e7501137f4bcbb7bd"
+          ACTUAL="$(docker image inspect "$BASE" --format '{{.Id}}')"
+          test "$ACTUAL" = "$EXPECTED"
+          echo "PASS - Base image identity"
+
+          echo "=== PREPARE DOCKERFILE ==="
+
+          cat > Dockerfile <<'EOF'
+          FROM docker.io/library/ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+          RUN apt-get -o Acquire::AllowInsecureRepositories=false \
+              -o Acquire::AllowDowngradeToInsecureRepositories=false update \
+              && apt-get install -y --no-install-recommends \
+              gpg gpgv python3 binutils ca-certificates \
+              && dpkg-query -W \
+              && dpkg -V gpg gpgv \
+              && rm -rf /var/lib/apt/lists/*
+          EOF
+
+          echo "=== BUILD VERIFICATION IMAGE ==="
+          docker build --platform linux/amd64 \
+            --no-cache \
+            -t debian-verifier-lab:alt07 .
+
+          IMAGE_ID="$(docker image inspect \
+            debian-verifier-lab:alt07 --format '{{.Id}}')"
+
+          echo "Prepared image: $IMAGE_ID"
+
+          echo "=== PREPARE SECCOMP POLICY ==="
+
+          cat > seccomp.json <<'EOF'
+          {
+            "defaultAction": "SCMP_ACT_ALLOW",
+            "syscalls": [
+              {
+                "names": [
+                  "socket",
+                  "socketpair",
+                  "connect",
+                  "bind",
+                  "listen",
+                  "accept",
+                  "accept4",
+                  "io_uring_setup",
+                  "io_uring_enter",
+                  "io_uring_register"
+                ],
+                "action": "SCMP_ACT_ERRNO",
+                "errnoRet": 1
+              }
+            ]
+          }
+          EOF
+
+          sha256sum Dockerfile seccomp.json
+
+          echo "=== START SYNTHETIC TESTS ==="
+
+          timeout 120s docker run --rm -i \
+            --pull=never \
+            --network none \
+            --read-only \
+            --user 65534:65534 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges=true \
+            --security-opt "seccomp=$WORK/seccomp.json" \
+            --memory 512m \
+            --memory-swap 512m \
+            --cpus 1 \
+            --pids-limit 64 \
+            --ipc none \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777 \
+            --env HOME=/tmp \
+            --env GNUPGHOME=/tmp/gnupg \
+            "$IMAGE_ID" python3 - <<'PY'
+          import os
+          import socket
+          import errno
+          import hashlib
+          import subprocess
+
+          def check(condition, name):
+              if not condition:
+                  raise RuntimeError("FAIL - " + name)
+              print("PASS - " + name, flush=True)
+
+          check(os.getuid() == 65534, "Non-root user")
+          check(os.geteuid() == 65534, "Non-root effective UID")
+
+          status = {}
+          with open("/proc/self/status") as f:
+              for line in f:
+                  if ":" in line:
+                      key, value = line.split(":", 1)
+                      status[key] = value.strip()
+
+          check(int(status["CapEff"], 16) == 0,
+                "No effective capabilities")
+          check(int(status["CapBnd"], 16) == 0,
+                "Empty capability bounding set")
+          check(status["NoNewPrivs"] == "1",
+                "No new privileges")
+          check(status["Seccomp"] == "2",
+                "Seccomp filter active")
+
+          check(bool(os.statvfs("/").f_flag & os.ST_RDONLY),
+                "Root filesystem read-only")
+
+          for path in ["/etc/alt07-test", "/usr/alt07-test"]:
+              try:
+                  with open(path, "x") as f:
+                      f.write("synthetic")
+              except OSError as e:
+                  check(e.errno in (errno.EROFS, errno.EACCES,
+                                   errno.EPERM),
+                        "Write blocked: " + path)
+              else:
+                  raise RuntimeError("FAIL - Unexpected write")
+
+          with open("/tmp/alt07-test", "x") as f:
+              f.write("synthetic")
+
+          os.unlink("/tmp/alt07-test")
+          check(True, "Temporary storage writable")
+
+          for family in [socket.AF_INET,
+                         socket.AF_INET6,
+                         socket.AF_UNIX]:
+              try:
+                  s = socket.socket(family, socket.SOCK_STREAM)
+              except OSError as e:
+                  check(e.errno == errno.EPERM,
+                        "Socket denied: " + str(family))
+              else:
+                  s.close()
+                  raise RuntimeError("FAIL - Socket permitted")
+
+          check(not os.path.exists("/var/run/docker.sock"),
+                "Docker socket absent")
+
+          print("=== RESOURCE LIMITS ===")
+          for path in [
+              "/sys/fs/cgroup/memory.max",
+              "/sys/fs/cgroup/pids.max",
+              "/sys/fs/cgroup/cpu.max"
+          ]:
+              with open(path) as f:
+                  value = f.read().strip()
+              print(path, value)
+              if path.endswith("memory.max"):
+                  check(int(value) == 536870912,
+                        "Memory limit")
+              elif path.endswith("pids.max"):
+                  check(int(value) == 64,
+                        "Process limit")
+              else:
+                  quota, period = value.split()
+                  check(int(quota) == int(period),
+                        "CPU limit")
+
+          print("=== VERIFIER INVENTORY ===")
+          for path in ["/usr/bin/gpg", "/usr/bin/gpgv"]:
+              check(os.path.isfile(path), path + " exists")
+              with open(path, "rb") as f:
+                  print(hashlib.sha256(f.read()).hexdigest(), path)
+
+              subprocess.run(
+                  ["readelf", "-d", path],
+                  check=True
+              )
+
+          subprocess.run(
+              ["dpkg-query", "-W", "gpg", "gpgv"],
+              check=True
+          )
+
+          print("=== SYNTHETIC TESTS PASS ===")
+          PY
+
+          echo "=== BOOT-05B-ALT-07 COMPLETE ==="
