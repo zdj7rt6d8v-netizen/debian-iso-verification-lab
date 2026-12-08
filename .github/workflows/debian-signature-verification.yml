@@ -1,0 +1,386 @@
+name: Debian Signature Verification
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  verify-debian:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Verify Debian signatures in isolated container
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          WORK="$(mktemp -d)"
+          cd "$WORK"
+          mkdir inputs
+
+          echo "=== BOOT-05B-ALT-08C ==="
+          echo "Runner image: ${ImageVersion:-unknown}"
+          echo "Commit: $GITHUB_SHA"
+          echo "Run ID: $GITHUB_RUN_ID"
+
+          BASE="docker.io/library/ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391"
+
+          echo "=== ACQUIRE ORIGINAL PUBLIC INPUTS ==="
+
+          for FILE in SHA256SUMS SHA256SUMS.sign SHA512SUMS SHA512SUMS.sign debian-cd-6294BE9B.asc; do
+            curl --fail --silent --show-error \
+              --proto '=https' \
+              --max-time 30 \
+              --output "inputs/$FILE" \
+              "https://raw.githubusercontent.com/zdj7rt6d8v-netizen/debian-iso-verification-lab/$GITHUB_SHA/$FILE"
+          done
+
+          cat > expected.sha256 <<'EOF'
+          8ba9b52ef12f61976c901fa3ffb1ddee6bfba68933a44b812a11d0604ff67f99  inputs/SHA256SUMS
+          ab84b032994ec3c135c8546116f8e92add9d09959f7a64cddea3c0a6d120f3bf  inputs/SHA256SUMS.sign
+          e10599b6f4aff7a226d8669e7a7fc180b059fa23379be9cb7e2050bc2c462123  inputs/SHA512SUMS
+          413ed5de2c8d45b97b4722bf24067d0e5c16c43eb623cb45d536588d80b9d20b  inputs/SHA512SUMS.sign
+          5717bfdc779ed3655d4bc3cf5c12b07f6e38c610203c0b726788610a05caef7f  inputs/debian-cd-6294BE9B.asc
+          EOF
+
+          sha256sum --check expected.sha256
+
+          chmod 755 inputs
+          chmod 444 inputs/*
+
+          echo "=== PREPARE PINNED CONTAINER ==="
+
+          docker pull --platform linux/amd64 "$BASE"
+
+          test "$(docker image inspect "$BASE" --format '{{.Id}}')" = \
+            "sha256:c847a562cd51fccc7a4a756c7afe6fba01e5249a7c8d611e7501137f4bcbb7bd"
+
+          cat > Dockerfile <<'EOF'
+          FROM docker.io/library/ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+          RUN apt-get -o Acquire::AllowInsecureRepositories=false \
+              -o Acquire::AllowDowngradeToInsecureRepositories=false update \
+              && apt-get install -y --no-install-recommends \
+              gpg=2.4.4-2ubuntu17.6 \
+              gpgv=2.4.4-2ubuntu17.6 \
+              python3 binutils ca-certificates \
+              && dpkg-query -W \
+              && dpkg -V gpg gpgv \
+              && rm -rf /var/lib/apt/lists/*
+          EOF
+
+          docker build --no-cache \
+            --platform linux/amd64 \
+            -t debian-verifier-lab:alt08 .
+
+          IMAGE_ID="$(docker image inspect \
+            debian-verifier-lab:alt08 --format '{{.Id}}')"
+
+          echo "Prepared image: $IMAGE_ID"
+
+          cat > seccomp.json <<'EOF'
+          {
+            "defaultAction": "SCMP_ACT_ALLOW",
+            "syscalls": [
+              {
+                "names": [
+                  "socket",
+                  "socketpair",
+                  "connect",
+                  "bind",
+                  "listen",
+                  "accept",
+                  "accept4",
+                  "io_uring_setup",
+                  "io_uring_enter",
+                  "io_uring_register"
+                ],
+                "action": "SCMP_ACT_ERRNO",
+                "errnoRet": 1
+              }
+            ]
+          }
+          EOF
+
+          sha256sum Dockerfile seccomp.json
+
+          echo "=== ISOLATED VERIFICATION ==="
+
+          timeout 180s docker run --rm -i \
+            --pull=never \
+            --network none \
+            --read-only \
+            --user 65534:65534 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges=true \
+            --security-opt "seccomp=$WORK/seccomp.json" \
+            --memory 512m \
+            --memory-swap 512m \
+            --cpus 1 \
+            --pids-limit 64 \
+            --ipc none \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777 \
+            --mount "type=bind,source=$WORK/inputs,target=/inputs,readonly" \
+            --env HOME=/tmp \
+            --env GNUPGHOME=/tmp/gnupg \
+            "$IMAGE_ID" python3 - <<'PY'
+          import os
+          import socket
+          import errno
+          import hashlib
+          import subprocess
+          import time
+
+          def check(condition, name):
+              if not condition:
+                  raise RuntimeError("BLOCKED - " + name)
+              print("PASS - " + name, flush=True)
+
+          def run(args):
+              print("COMMAND:", " ".join(args), flush=True)
+              p = subprocess.run(
+                  args, capture_output=True,
+                  text=True, timeout=30
+              )
+              print(p.stdout, flush=True)
+              print(p.stderr, flush=True)
+              print("EXIT CODE:", p.returncode, flush=True)
+              check(p.returncode == 0, args[0] + " exit")
+              return p.stdout
+
+          check(os.getuid() == 65534, "Non-root UID")
+          check(os.geteuid() == 65534, "Non-root EUID")
+
+          status = {}
+          with open("/proc/self/status") as f:
+              for line in f:
+                  if ":" in line:
+                      key, value = line.split(":", 1)
+                      status[key] = value.strip()
+
+          check(int(status["CapEff"], 16) == 0,
+                "No effective capabilities")
+          check(int(status["CapBnd"], 16) == 0,
+                "Empty capability bounding set")
+          check(status["NoNewPrivs"] == "1",
+                "No new privileges")
+          check(status["Seccomp"] == "2",
+                "Seccomp active")
+
+          for path in ["/", "/inputs"]:
+              check(bool(os.statvfs(path).f_flag & os.ST_RDONLY),
+                    path + " read-only")
+
+          for path in ["/etc/alt08-test",
+                       "/usr/alt08-test",
+                       "/inputs/alt08-test"]:
+              try:
+                  with open(path, "x") as f:
+                      f.write("synthetic")
+              except OSError as e:
+                  check(e.errno in (errno.EROFS,
+                                   errno.EACCES,
+                                   errno.EPERM),
+                        "Write denied: " + path)
+              else:
+                  raise RuntimeError("BLOCKED - Unexpected write")
+
+          for family in [socket.AF_INET,
+                         socket.AF_INET6,
+                         socket.AF_UNIX]:
+              try:
+                  s = socket.socket(family, socket.SOCK_STREAM)
+              except OSError as e:
+                  check(e.errno == errno.EPERM,
+                        "Socket denied: " + str(family))
+              else:
+                  s.close()
+                  raise RuntimeError("BLOCKED - Socket permitted")
+
+          check(not os.path.exists("/var/run/docker.sock"),
+                "Docker socket absent")
+
+          for name, expected in [
+              ("memory.max", "536870912"),
+              ("memory.swap.max", "0"),
+              ("pids.max", "64")
+          ]:
+              with open("/sys/fs/cgroup/" + name) as f:
+                  check(f.read().strip() == expected, name)
+
+          with open("/sys/fs/cgroup/cpu.max") as f:
+              quota, period = f.read().split()
+              check(int(quota) == int(period), "CPU limit")
+
+          os.mkdir("/tmp/gnupg", 0o700)
+
+          print("=== VERIFIER IDENTITIES ===")
+
+          expected = {
+              "/usr/bin/gpg":
+              "403e04c779ad9fab3895c405f8c53d35ab59fa8e3b8bbe3437f61bc41f468dd4",
+              "/usr/bin/gpgv":
+              "f14d026b9eae172c432e015bce227483293b4966f2f3fdcfa582f71d3dbb2ae8"
+          }
+
+          for path, digest in expected.items():
+              with open(path, "rb") as f:
+                  actual = hashlib.sha256(f.read()).hexdigest()
+              check(actual == digest, path + " SHA256")
+
+              run(["readelf", "-d", path])
+
+          print("=== TRANSITIVE DEPENDENCIES ===")
+
+          libraries = set()
+
+          for path in expected:
+              output = run(["ldd", path])
+              check("not found" not in output,
+                    "All libraries resolved")
+
+              for line in output.splitlines():
+                  for token in line.split():
+                      if token.startswith("/") and os.path.isfile(token):
+                          libraries.add(os.path.realpath(token))
+
+          for path in sorted(libraries):
+              with open(path, "rb") as f:
+                  print(hashlib.sha256(f.read()).hexdigest(), path)
+
+          run(["dpkg-query", "-W", "gpg", "gpgv"])
+
+          print("=== PUBLIC KEY INSPECTION ===")
+
+          fingerprint = "DF9B9C49EAA9298432589D76DA87E80D6294BE9B"
+
+          gpg = [
+              "/usr/bin/gpg",
+              "--no-options",
+              "--homedir", "/tmp/gnupg",
+              "--batch",
+              "--no-tty",
+              "--no-autostart",
+              "--disable-dirmngr",
+              "--no-auto-key-retrieve",
+              "--auto-key-locate", "clear",
+              "--no-auto-key-import",
+              "--no-auto-check-trustdb"
+          ]
+
+          run(gpg + ["--version"])
+
+          run(gpg + [
+              "--output", "/tmp/debian-public.gpg",
+              "--dearmor",
+              "/inputs/debian-cd-6294BE9B.asc"
+          ])
+
+          gpg += [
+              "--no-default-keyring",
+              "--keyring", "/tmp/debian-public.gpg"
+          ]
+
+          keys = run(gpg + [
+              "--with-colons",
+              "--with-fingerprint",
+              "--with-subkey-fingerprint",
+              "--list-keys"
+          ])
+
+          primary = []
+          previous = None
+
+          for line in keys.splitlines():
+              fields = line.split(":")
+              kind = fields[0]
+
+              if kind in ("pub", "sub"):
+                  previous = kind
+                  check(fields[1] not in ("r", "e", "d", "i"),
+                        kind + " lifecycle status")
+                  if fields[6]:
+                      check(int(fields[6]) > int(time.time()),
+                            kind + " expiration")
+
+              elif kind == "fpr" and previous == "pub":
+                  primary.append(fields[9])
+                  previous = None
+
+          check(primary == [fingerprint],
+                "Authorized primary fingerprint")
+
+          run(gpg + [
+              "--with-colons",
+              "--check-sigs",
+              fingerprint
+          ])
+
+          print("=== VERIFY BOTH DETACHED SIGNATURES ===")
+
+          for name in ["SHA256SUMS", "SHA512SUMS"]:
+              signature = "/inputs/" + name + ".sign"
+              manifest = "/inputs/" + name
+
+              for verifier in [
+                  [
+                      "/usr/bin/gpgv",
+                      "--homedir", "/tmp/gnupg",
+                      "--keyring", "/tmp/debian-public.gpg",
+                      "--status-fd", "1"
+                  ],
+                  gpg + ["--status-fd", "1", "--verify"]
+              ]:
+                  result = run(verifier + [signature, manifest])
+
+                  valid = [
+                      line.split()
+                      for line in result.splitlines()
+                      if line.startswith("[GNUPG:] VALIDSIG ")
+                  ]
+
+                  check(len(valid) == 1,
+                        name + " VALIDSIG")
+
+                  check(valid[0][2] == fingerprint or
+                        valid[0][-1] == fingerprint,
+                        name + " authorized signer")
+
+                  for bad in [
+                      "BADSIG", "ERRSIG", "REVKEYSIG",
+                      "EXPKEYSIG", "EXPSIG", "KEYEXPIRED",
+                      "SIGEXPIRED", "KEYREVOKED"
+                  ]:
+                      check("[GNUPG:] " + bad not in result,
+                            name + " no " + bad)
+
+          print("=== AUTHENTICATED ISO CHECKSUMS ===")
+
+          target = "debian-13.8.0-amd64-DVD-1.iso"
+
+          for name, length in [
+              ("SHA256SUMS", 64),
+              ("SHA512SUMS", 128)
+          ]:
+              matches = []
+              with open("/inputs/" + name) as f:
+                  for line in f:
+                      parts = line.split()
+                      if len(parts) == 2 and \
+                         parts[1].lstrip("*") == target:
+                          matches.append(parts[0])
+
+              check(len(matches) == 1, name + " exact ISO entry")
+              check(len(matches[0]) == length, name + " digest length")
+              int(matches[0], 16)
+              print(name, matches[0], target)
+
+          print("=== SIGNATURE CHECKS COMPLETE ===")
+          print("Current public key freshness requires separate confirmation.")
+          PY
+
+          echo "=== INPUT REGRESSION ==="
+          sha256sum --check expected.sha256
+
+          echo "=== BOOT-05B-ALT-08C COMPLETE ==="
