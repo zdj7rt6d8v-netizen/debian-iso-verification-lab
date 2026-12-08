@@ -1,0 +1,46 @@
+name: Linux Container Preparation
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  container-preparation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Acquire and identify official Ubuntu image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "=== CONTAINER PREPARATION ==="
+
+          echo "=== RUNNER IDENTITY ==="
+          echo "Image OS: ${ImageOS:-unknown}"
+          echo "Image Version: ${ImageVersion:-unknown}"
+
+          echo "=== ACQUIRE OFFICIAL IMAGE ==="
+          docker pull --platform linux/amd64 \
+            docker.io/library/ubuntu:24.04
+
+          echo "=== IMAGE IDENTITY ==="
+          docker image inspect \
+            docker.io/library/ubuntu:24.04 \
+            --format '{{json .RepoDigests}}'
+
+          docker image inspect \
+            docker.io/library/ubuntu:24.04 \
+            --format 'ID={{.Id}} OS={{.Os}} ARCH={{.Architecture}}'
+
+          echo "=== IMAGE SIZE ==="
+          docker image inspect \
+            docker.io/library/ubuntu:24.04 \
+            --format '{{.Size}}'
+
+          echo "=== DOCKER SECURITY OPTIONS ==="
+          docker info --format '{{json .SecurityOptions}}'
+
+          echo "=== ACQUISITION COMPLETE ==="
