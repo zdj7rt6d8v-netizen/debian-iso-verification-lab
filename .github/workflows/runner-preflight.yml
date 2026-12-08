@@ -1,0 +1,37 @@
+name: Linux Runner Preflight
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - name: Inspect runner environment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "=== RUNNER PREFLIGHT ==="
+
+          echo "=== OPERATING SYSTEM ==="
+          cat /etc/os-release
+          uname -m
+
+          echo "=== RUNNER IMAGE ==="
+          echo "Image OS: ${ImageOS:-unknown}"
+          echo "Image Version: ${ImageVersion:-unknown}"
+
+          echo "=== AVAILABLE TOOLS ==="
+          for tool in gpg gpgv docker python3 sha256sum sha512sum; do
+            command -v "$tool" || echo "$tool: NOT AVAILABLE"
+          done
+
+          echo "=== PACKAGE INVENTORY ==="
+          dpkg-query -W gpg gpgv gnupg || true
+
+          echo "=== PREFLIGHT COMPLETE ==="
