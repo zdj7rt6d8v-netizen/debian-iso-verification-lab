@@ -18,13 +18,12 @@ jobs:
           set -euo pipefail
 
           BASE="docker.io/library/ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391"
-
           FPR="DF9B9C49EAA9298432589D76DA87E80D6294BE9B"
 
           WORK="$(mktemp -d)"
           cd "$WORK"
 
-          echo "=== BOOT-05B-ALT-09B ==="
+          echo "=== BOOT-05B-ALT-09C ==="
           date -u
           echo "Runner image: ${ImageVersion:-unknown}"
 
@@ -32,11 +31,14 @@ jobs:
 
           test "$(docker image inspect "$BASE" --format '{{.Id}}')" = "sha256:c847a562cd51fccc7a4a756c7afe6fba01e5249a7c8d611e7501137f4bcbb7bd"
 
+          echo "PASS - Base image identity"
+
           cat > Dockerfile <<'EOF'
           FROM docker.io/library/ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
           RUN apt-get -o Acquire::AllowInsecureRepositories=false \
               -o Acquire::AllowDowngradeToInsecureRepositories=false update \
-              && apt-get install -y --no-install-recommends \
+              && DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC \
+              apt-get install -y --no-install-recommends \
               gpg=2.4.4-2ubuntu17.6 \
               gpgv=2.4.4-2ubuntu17.6 \
               python3 ca-certificates \
@@ -45,10 +47,10 @@ jobs:
 
           docker build --no-cache \
             --platform linux/amd64 \
-            -t debian-trust-lab:alt09b .
+            -t debian-trust-lab:alt09c .
 
           IMAGE="$(docker image inspect \
-            debian-trust-lab:alt09b --format '{{.Id}}')"
+            debian-trust-lab:alt09c --format '{{.Id}}')"
 
           echo "Image: $IMAGE"
 
@@ -113,6 +115,13 @@ jobs:
 
           FPR = "DF9B9C49EAA9298432589D76DA87E80D6294BE9B"
 
+          EXPECTED = {
+              "/usr/bin/gpg":
+                  "403e04c779ad9fab3895c405f8c53d35ab59fa8e3b8bbe3437f61bc41f468dd4",
+              "/usr/bin/gpgv":
+                  "f14d026b9eae172c432e015bce227483293b4966f2f3fdcfa582f71d3dbb2ae8"
+          }
+
           def check(condition, label):
               if not condition:
                   raise RuntimeError("FAIL - " + label)
@@ -120,46 +129,92 @@ jobs:
 
           def run(args):
               p = subprocess.run(
-                  args, capture_output=True, text=True,
-                  timeout=30
+                  args, capture_output=True,
+                  text=True, timeout=30
               )
               print(p.stdout, flush=True)
               print(p.stderr, flush=True)
-              check(p.returncode == 0, args[0] + " exit")
+              check(p.returncode == 0,
+                    args[0] + " exit")
               return p.stdout
 
           print("=== ISOLATION REGRESSION ===")
 
           check(os.getuid() == 65534, "Non-root UID")
+          check(os.geteuid() == 65534, "Non-root effective UID")
 
           status = {}
+
           with open("/proc/self/status") as f:
               for line in f:
                   if ":" in line:
                       k, v = line.split(":", 1)
                       status[k] = v.strip()
 
-          check(status["NoNewPrivs"] == "1", "No new privileges")
-          check(int(status["CapEff"], 16) == 0, "No capabilities")
-          check(int(status["CapBnd"], 16) == 0, "No bounding capabilities")
-          check(status["Seccomp"] == "2", "Seccomp active")
+          check(status["NoNewPrivs"] == "1",
+                "No new privileges")
+
+          check(int(status["CapEff"], 16) == 0,
+                "No capabilities")
+
+          check(int(status["CapBnd"], 16) == 0,
+                "No bounding capabilities")
+
+          check(status["Seccomp"] == "2",
+                "Seccomp active")
+
           check(bool(os.statvfs("/").f_flag & os.ST_RDONLY),
                 "Read-only root")
+
           check(bool(os.statvfs("/inputs").f_flag & os.ST_RDONLY),
                 "Read-only inputs")
 
-          for family in (socket.AF_INET, socket.AF_INET6, socket.AF_UNIX):
+          for family in (
+              socket.AF_INET,
+              socket.AF_INET6,
+              socket.AF_UNIX
+          ):
               try:
-                  s = socket.socket(family, socket.SOCK_STREAM)
+                  s = socket.socket(
+                      family, socket.SOCK_STREAM
+                  )
               except OSError as e:
-                  check(e.errno == errno.EPERM, "Socket denied")
+                  check(e.errno == errno.EPERM,
+                        "Socket denied: " + str(family))
               else:
                   s.close()
-                  raise RuntimeError("FAIL - Socket permitted")
+                  raise RuntimeError(
+                      "FAIL - Socket permitted"
+                  )
+
+          check(not os.path.exists("/var/run/docker.sock"),
+                "Docker socket absent")
+
+          print("=== RESOURCE LIMITS ===")
+
+          for name, expected in (
+              ("memory.max", "536870912"),
+              ("pids.max", "64")
+          ):
+              with open("/sys/fs/cgroup/" + name) as f:
+                  check(f.read().strip() == expected, name)
+
+          with open("/sys/fs/cgroup/cpu.max") as f:
+              quota, period = f.read().split()
+              check(int(quota) == int(period), "CPU limit")
 
           print("=== PACKAGE INTEGRITY ===")
 
-          run(["dpkg-query", "-W", "gpg", "gpgv"])
+          versions = run([
+              "dpkg-query", "-W",
+              "-f=${Package} ${Version}\n",
+              "gpg", "gpgv"
+          ])
+
+          check(set(versions.splitlines()) == {
+              "gpg 2.4.4-2ubuntu17.6",
+              "gpgv 2.4.4-2ubuntu17.6"
+          }, "Expected package versions")
 
           allowed = {
               "/usr/share/man/man1/gpg.1.gz",
@@ -173,8 +228,11 @@ jobs:
               if not line.strip():
                   continue
               fields = line.split()
-              check(fields[0] == "missing" and fields[-1] in allowed,
-                    "Documentation-only discrepancy: " + line)
+              check(
+                  fields[0] == "missing"
+                  and fields[-1] in allowed,
+                  "Documentation-only discrepancy: " + line
+              )
 
           print("=== PACKAGE EXCLUSION RULES ===")
 
@@ -190,38 +248,86 @@ jobs:
 
           print("=== VERIFIER IDENTITIES ===")
 
-          for path in ("/usr/bin/gpg", "/usr/bin/gpgv"):
+          for path, expected in EXPECTED.items():
               with open(path, "rb") as f:
-                  print(hashlib.sha256(f.read()).hexdigest(), path)
+                  actual = hashlib.sha256(f.read()).hexdigest()
+
+              print(actual, path)
+              check(actual == expected,
+                    "Expected SHA256: " + path)
 
           print("=== CURRENT PUBLIC KEY ===")
 
           os.mkdir("/tmp/gnupg", 0o700)
 
           common = [
-              "gpg", "--no-options",
+              "/usr/bin/gpg",
+              "--no-options",
               "--homedir", "/tmp/gnupg",
-              "--batch", "--no-tty",
+              "--batch",
+              "--no-tty",
               "--no-autostart",
               "--disable-dirmngr",
               "--no-auto-key-retrieve",
               "--no-auto-key-import",
+              "--auto-key-locate", "clear",
               "--no-auto-check-trustdb"
           ]
 
-          run(common + ["--import", "/inputs/current-key.asc"])
+          print("=== PUBLIC KEY DEARMOR ===")
 
-          listing = run(common + [
-              "--with-colons", "--with-fingerprint",
-              "--with-subkey-fingerprint", "--list-keys"
+          keyring = "/tmp/gnupg/debian-public.gpg"
+
+          run(common + [
+              "--output", keyring,
+              "--dearmor",
+              "/inputs/current-key.asc"
           ])
 
-          rows = [line.split(":") for line in listing.splitlines()]
-          primary = [r for r in rows if r[0] == "pub"]
-          fingerprints = [r[9] for r in rows if r[0] == "fpr"]
+          check(os.path.isfile(keyring),
+                "Binary public keyring exists")
 
-          check(len(primary) == 1, "Single primary key")
-          check(bool(fingerprints) and fingerprints[0] == FPR,
+          check(os.path.getsize(keyring) > 0,
+                "Binary public keyring not empty")
+
+          with open(keyring, "rb") as f:
+              baseline = hashlib.sha256(f.read()).hexdigest()
+
+          print("Keyring SHA256:", baseline)
+
+          public = common + [
+              "--no-default-keyring",
+              "--keyring", keyring
+          ]
+
+          print("=== PUBLIC KEY INSPECTION ===")
+
+          listing = run(public + [
+              "--with-colons",
+              "--with-fingerprint",
+              "--with-subkey-fingerprint",
+              "--list-keys"
+          ])
+
+          rows = [
+              line.split(":")
+              for line in listing.splitlines()
+          ]
+
+          primary = [
+              r for r in rows if r[0] == "pub"
+          ]
+
+          fingerprints = [
+              r[9] for r in rows
+              if r[0] == "fpr"
+          ]
+
+          check(len(primary) == 1,
+                "Single primary key")
+
+          check(bool(fingerprints)
+                and fingerprints[0] == FPR,
                 "Expected primary fingerprint")
 
           key = primary[0]
@@ -236,24 +342,38 @@ jobs:
 
           print("=== SELF-SIGNATURE VALIDATION ===")
 
-          signatures = run(common + [
-              "--with-colons", "--check-sigs", FPR
+          signatures = run(public + [
+              "--with-colons",
+              "--check-sigs", FPR
           ])
 
           sigrows = [
-              line.split(":") for line in signatures.splitlines()
+              line.split(":")
+              for line in signatures.splitlines()
               if line.startswith("sig:")
           ]
 
           valid_self = [
               r for r in sigrows
-              if len(r) > 4 and r[1] == "!"
+              if len(r) > 12
+              and r[1] == "!"
               and r[4].upper() == FPR[-16:]
+              and r[10][:2] in ("10", "11", "12", "13")
+              and r[12].upper() == FPR
           ]
 
-          check(bool(valid_self), "Valid self-signature")
+          check(bool(valid_self),
+                "Valid primary self-certification")
+
+          print("=== KEYRING REGRESSION ===")
+
+          with open(keyring, "rb") as f:
+              final = hashlib.sha256(f.read()).hexdigest()
+
+          check(final == baseline,
+                "Public keyring unchanged")
 
           print("=== PUBLIC KEY INSPECTION COMPLETE ===")
           PY
 
-          echo "=== BOOT-05B-ALT-09B COMPLETE ==="
+          echo "=== BOOT-05B-ALT-09C COMPLETE ==="
