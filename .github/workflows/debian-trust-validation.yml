@@ -22,10 +22,15 @@ jobs:
 
           WORK="$(mktemp -d)"
           cd "$WORK"
+          mkdir inputs
 
-          echo "=== BOOT-05B-ALT-09C ==="
+          echo "=== BOOT-05B-ALT-09D ==="
           date -u
           echo "Runner image: ${ImageVersion:-unknown}"
+          echo "Run ID: $GITHUB_RUN_ID"
+          echo "Commit: $GITHUB_SHA"
+
+          echo "=== ACQUIRE PINNED BASE ==="
 
           docker pull --platform linux/amd64 "$BASE"
 
@@ -47,14 +52,33 @@ jobs:
 
           docker build --no-cache \
             --platform linux/amd64 \
-            -t debian-trust-lab:alt09c .
+            -t debian-trust-lab:alt09d .
 
           IMAGE="$(docker image inspect \
-            debian-trust-lab:alt09c --format '{{.Id}}')"
+            debian-trust-lab:alt09d --format '{{.Id}}')"
 
           echo "Image: $IMAGE"
 
-          mkdir -p inputs
+          echo "=== ACQUIRE ORIGINAL PUBLIC INPUTS ==="
+
+          for FILE in SHA256SUMS SHA256SUMS.sign SHA512SUMS SHA512SUMS.sign debian-cd-6294BE9B.asc; do
+            curl --fail --silent --show-error \
+              --proto '=https' \
+              --max-time 60 \
+              --max-filesize 1048576 \
+              --output "inputs/$FILE" \
+              "https://raw.githubusercontent.com/zdj7rt6d8v-netizen/debian-iso-verification-lab/$GITHUB_SHA/$FILE"
+          done
+
+          cat > expected.sha256 <<'EOF'
+          8ba9b52ef12f61976c901fa3ffb1ddee6bfba68933a44b812a11d0604ff67f99  inputs/SHA256SUMS
+          ab84b032994ec3c135c8546116f8e92add9d09959f7a64cddea3c0a6d120f3bf  inputs/SHA256SUMS.sign
+          e10599b6f4aff7a226d8669e7a7fc180b059fa23379be9cb7e2050bc2c462123  inputs/SHA512SUMS
+          413ed5de2c8d45b97b4722bf24067d0e5c16c43eb623cb45d536588d80b9d20b  inputs/SHA512SUMS.sign
+          5717bfdc779ed3655d4bc3cf5c12b07f6e38c610203c0b726788610a05caef7f  inputs/debian-cd-6294BE9B.asc
+          EOF
+
+          sha256sum --check expected.sha256
 
           echo "=== ACQUIRE CURRENT PUBLIC KEY ==="
 
@@ -67,6 +91,11 @@ jobs:
 
           sha256sum inputs/current-key.asc
           wc -c inputs/current-key.asc
+
+          sha256sum inputs/current-key.asc >> expected.sha256
+
+          chmod 755 inputs
+          chmod 444 inputs/*
 
           cat > seccomp.json <<'EOF'
           {
@@ -88,7 +117,9 @@ jobs:
 
           sha256sum Dockerfile seccomp.json
 
-          timeout 120s docker run --rm -i \
+          echo "=== ISOLATED TRUST VALIDATION ==="
+
+          timeout 180s docker run --rm -i \
             --pull=never \
             --network none \
             --read-only \
@@ -114,6 +145,7 @@ jobs:
           import time
 
           FPR = "DF9B9C49EAA9298432589D76DA87E80D6294BE9B"
+          SUBFPR = "47A8EA16451BF5C9B6915C64642A5AC311CD9819"
 
           EXPECTED = {
               "/usr/bin/gpg":
@@ -127,21 +159,28 @@ jobs:
                   raise RuntimeError("FAIL - " + label)
               print("PASS - " + label, flush=True)
 
+          def digest(path):
+              with open(path, "rb") as f:
+                  return hashlib.sha256(f.read()).hexdigest()
+
           def run(args):
+              print("COMMAND:", " ".join(args), flush=True)
               p = subprocess.run(
-                  args, capture_output=True,
-                  text=True, timeout=30
+                  args,
+                  capture_output=True,
+                  text=True,
+                  timeout=30
               )
               print(p.stdout, flush=True)
               print(p.stderr, flush=True)
-              check(p.returncode == 0,
-                    args[0] + " exit")
+              print("EXIT CODE:", p.returncode, flush=True)
+              check(p.returncode == 0, args[0] + " exit")
               return p.stdout
 
           print("=== ISOLATION REGRESSION ===")
 
           check(os.getuid() == 65534, "Non-root UID")
-          check(os.geteuid() == 65534, "Non-root effective UID")
+          check(os.geteuid() == 65534, "Non-root EUID")
 
           status = {}
 
@@ -155,7 +194,7 @@ jobs:
                 "No new privileges")
 
           check(int(status["CapEff"], 16) == 0,
-                "No capabilities")
+                "No effective capabilities")
 
           check(int(status["CapBnd"], 16) == 0,
                 "No bounding capabilities")
@@ -163,11 +202,26 @@ jobs:
           check(status["Seccomp"] == "2",
                 "Seccomp active")
 
-          check(bool(os.statvfs("/").f_flag & os.ST_RDONLY),
-                "Read-only root")
+          for path in ("/", "/inputs"):
+              check(bool(os.statvfs(path).f_flag & os.ST_RDONLY),
+                    "Read-only: " + path)
 
-          check(bool(os.statvfs("/inputs").f_flag & os.ST_RDONLY),
-                "Read-only inputs")
+          for path in (
+              "/etc/alt09d-test",
+              "/usr/alt09d-test",
+              "/inputs/alt09d-test"
+          ):
+              try:
+                  with open(path, "x") as f:
+                      f.write("synthetic")
+              except OSError as e:
+                  check(e.errno in (
+                      errno.EROFS,
+                      errno.EACCES,
+                      errno.EPERM
+                  ), "Write denied: " + path)
+              else:
+                  raise RuntimeError("FAIL - Unexpected write")
 
           for family in (
               socket.AF_INET,
@@ -175,17 +229,13 @@ jobs:
               socket.AF_UNIX
           ):
               try:
-                  s = socket.socket(
-                      family, socket.SOCK_STREAM
-                  )
+                  s = socket.socket(family, socket.SOCK_STREAM)
               except OSError as e:
                   check(e.errno == errno.EPERM,
                         "Socket denied: " + str(family))
               else:
                   s.close()
-                  raise RuntimeError(
-                      "FAIL - Socket permitted"
-                  )
+                  raise RuntimeError("FAIL - Socket permitted")
 
           check(not os.path.exists("/var/run/docker.sock"),
                 "Docker socket absent")
@@ -194,6 +244,7 @@ jobs:
 
           for name, expected in (
               ("memory.max", "536870912"),
+              ("memory.swap.max", "0"),
               ("pids.max", "64")
           ):
               with open("/sys/fs/cgroup/" + name) as f:
@@ -234,7 +285,7 @@ jobs:
                   "Documentation-only discrepancy: " + line
               )
 
-          print("=== PACKAGE EXCLUSION RULES ===")
+          rules = []
 
           for name in sorted(os.listdir("/etc/dpkg/dpkg.cfg.d")):
               path = "/etc/dpkg/dpkg.cfg.d/" + name
@@ -244,19 +295,24 @@ jobs:
                           if line.strip().startswith(
                               ("path-exclude", "path-include")
                           ):
+                              rules.append(line.strip())
                               print(name, line.strip())
+
+          check("path-exclude=/usr/share/man/*" in rules,
+                "Manual exclusion rule confirmed")
+
+          check("path-exclude=/usr/share/doc/*" in rules,
+                "Documentation exclusion rule confirmed")
 
           print("=== VERIFIER IDENTITIES ===")
 
           for path, expected in EXPECTED.items():
-              with open(path, "rb") as f:
-                  actual = hashlib.sha256(f.read()).hexdigest()
-
+              actual = digest(path)
               print(actual, path)
               check(actual == expected,
                     "Expected SHA256: " + path)
 
-          print("=== CURRENT PUBLIC KEY ===")
+          print("=== PUBLIC KEY PREPARATION ===")
 
           os.mkdir("/tmp/gnupg", 0o700)
 
@@ -274,8 +330,6 @@ jobs:
               "--no-auto-check-trustdb"
           ]
 
-          print("=== PUBLIC KEY DEARMOR ===")
-
           keyring = "/tmp/gnupg/debian-public.gpg"
 
           run(common + [
@@ -284,15 +338,10 @@ jobs:
               "/inputs/current-key.asc"
           ])
 
-          check(os.path.isfile(keyring),
-                "Binary public keyring exists")
-
           check(os.path.getsize(keyring) > 0,
-                "Binary public keyring not empty")
+                "Public keyring prepared")
 
-          with open(keyring, "rb") as f:
-              baseline = hashlib.sha256(f.read()).hexdigest()
-
+          baseline = digest(keyring)
           print("Keyring SHA256:", baseline)
 
           public = common + [
@@ -300,7 +349,7 @@ jobs:
               "--keyring", keyring
           ]
 
-          print("=== PUBLIC KEY INSPECTION ===")
+          print("=== KEY LIFECYCLE ===")
 
           listing = run(public + [
               "--with-colons",
@@ -314,31 +363,33 @@ jobs:
               for line in listing.splitlines()
           ]
 
-          primary = [
-              r for r in rows if r[0] == "pub"
-          ]
-
-          fingerprints = [
-              r[9] for r in rows
-              if r[0] == "fpr"
-          ]
+          primary = [r for r in rows if r[0] == "pub"]
+          subkeys = [r for r in rows if r[0] == "sub"]
+          fingerprints = [r[9] for r in rows if r[0] == "fpr"]
 
           check(len(primary) == 1,
                 "Single primary key")
 
-          check(bool(fingerprints)
-                and fingerprints[0] == FPR,
-                "Expected primary fingerprint")
+          check(len(subkeys) == 1,
+                "Expected single subkey")
 
-          key = primary[0]
+          check(fingerprints == [FPR, SUBFPR],
+                "Expected primary and subkey fingerprints")
 
-          check(key[1] not in ("r", "e", "d", "i"),
-                "No revoked, expired, disabled or invalid primary key")
+          for key in primary + subkeys:
+              check(key[1] not in ("r", "e", "d", "i"),
+                    "Valid lifecycle status: " + key[4])
 
-          expiration = int(key[6] or "0")
+              expiration = int(key[6] or "0")
 
-          check(expiration == 0 or expiration > time.time(),
-                "Primary key expiration")
+              check(expiration == 0 or expiration > time.time(),
+                    "Expiration check: " + key[4])
+
+          check("s" in primary[0][11],
+                "Primary key signing capability")
+
+          check("e" in subkeys[0][11],
+                "Subkey encryption capability")
 
           print("=== SELF-SIGNATURE VALIDATION ===")
 
@@ -347,33 +398,154 @@ jobs:
               "--check-sigs", FPR
           ])
 
-          sigrows = [
-              line.split(":")
-              for line in signatures.splitlines()
-              if line.startswith("sig:")
-          ]
+          context = None
+          valid_self = []
+          valid_binding = []
 
-          valid_self = [
-              r for r in sigrows
-              if len(r) > 12
-              and r[1] == "!"
-              and r[4].upper() == FPR[-16:]
-              and r[10][:2] in ("10", "11", "12", "13")
-              and r[12].upper() == FPR
-          ]
+          for line in signatures.splitlines():
+              r = line.split(":")
+
+              if r[0] in ("pub", "uid", "uat", "sub"):
+                  context = r[0]
+
+              if r[0] == "rev" and r[1] == "!":
+                  raise RuntimeError(
+                      "FAIL - Valid revocation detected"
+                  )
+
+              if r[0] != "sig" or len(r) < 11:
+                  continue
+
+              if r[1] != "!":
+                  continue
+
+              if r[4].upper() != FPR[-16:]:
+                  continue
+
+              sigclass = r[10][:2]
+
+              if len(r) > 12 and r[12]:
+                  check(r[12].upper() == FPR,
+                        "Issuer fingerprint consistency")
+
+              if context == "uid" and sigclass in (
+                  "10", "11", "12", "13"
+              ):
+                  valid_self.append(r)
+
+              if context == "sub" and sigclass == "18":
+                  valid_binding.append(r)
 
           check(bool(valid_self),
-                "Valid primary self-certification")
+                "Cryptographically valid primary self-certification")
+
+          check(bool(valid_binding),
+                "Cryptographically valid subkey binding")
+
+          print("=== VERIFY ORIGINAL MANIFESTS WITH CURRENT KEY ===")
+
+          forbidden = {
+              "BADSIG", "ERRSIG", "REVKEYSIG",
+              "EXPKEYSIG", "EXPSIG", "KEYEXPIRED",
+              "SIGEXPIRED", "KEYREVOKED", "NO_PUBKEY",
+              "FAILURE", "ERROR"
+          }
+
+          verified = 0
+
+          for name in ("SHA256SUMS", "SHA512SUMS"):
+              signature = "/inputs/" + name + ".sign"
+              manifest = "/inputs/" + name
+
+              verifiers = [
+                  [
+                      "/usr/bin/gpgv",
+                      "--homedir", "/tmp/gnupg",
+                      "--keyring", keyring,
+                      "--status-fd", "1"
+                  ],
+                  public + [
+                      "--status-fd", "1",
+                      "--verify"
+                  ]
+              ]
+
+              for verifier in verifiers:
+                  output = run(
+                      verifier + [signature, manifest]
+                  )
+
+                  states = [
+                      line.split()
+                      for line in output.splitlines()
+                      if line.startswith("[GNUPG:] ")
+                  ]
+
+                  valid = [
+                      r for r in states
+                      if len(r) > 2 and r[1] == "VALIDSIG"
+                  ]
+
+                  check(len(valid) == 1,
+                        name + " single VALIDSIG")
+
+                  check(valid[0][2] == FPR,
+                        name + " expected signing fingerprint")
+
+                  check(not any(
+                      r[1] in forbidden for r in states
+                  ), name + " no invalidating status")
+
+                  verified += 1
+
+          check(verified == 4,
+                "Four signature verifications completed")
+
+          print("=== AUTHENTICATED ISO CHECKSUMS ===")
+
+          target = "debian-13.8.0-amd64-DVD-1.iso"
+
+          expected_iso = {
+              "SHA256SUMS":
+                  "971a58f2dc7468bbefda667074d18703f7437e92ac375e5f2047d2fbed1c41a0",
+              "SHA512SUMS":
+                  "1f0d11daf546bf7e081fb2064aba1d8e3a6208a4ee71dcc4818c298beca23b63f852c4e48fb558702c6471521c3d72e0a84b83b6cf44eeda4e27498192cd9e43"
+          }
+
+          for name, expected in expected_iso.items():
+              matches = []
+
+              with open("/inputs/" + name) as f:
+                  for line in f:
+                      parts = line.split()
+
+                      if len(parts) == 2 and \
+                         parts[1].lstrip("*") == target:
+                          matches.append(parts[0].lower())
+
+              check(len(matches) == 1,
+                    name + " exact ISO entry")
+
+              check(matches[0] == expected,
+                    name + " expected ISO checksum")
+
+              print(name, matches[0], target)
 
           print("=== KEYRING REGRESSION ===")
 
-          with open(keyring, "rb") as f:
-              final = hashlib.sha256(f.read()).hexdigest()
-
-          check(final == baseline,
+          check(digest(keyring) == baseline,
                 "Public keyring unchanged")
 
-          print("=== PUBLIC KEY INSPECTION COMPLETE ===")
+          for path, expected in EXPECTED.items():
+              check(digest(path) == expected,
+                    "Verifier unchanged: " + path)
+
+          print("=== CRYPTOGRAPHIC CHECKS COMPLETE ===")
+          print("Lifecycle evaluated against retrieved public key.")
           PY
 
-          echo "=== BOOT-05B-ALT-09C COMPLETE ==="
+          echo "=== INPUT REGRESSION ==="
+
+          sha256sum --check expected.sha256
+
+          echo "=== BOOT-05B-ALT-09D COMPLETE ==="
